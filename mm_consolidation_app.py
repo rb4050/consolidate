@@ -301,9 +301,15 @@ def consolidate(source, threshold=80):
         })
 
     conflict_fields = [
-        ("MAKTX", "maktx"), ("MATKL", "matkl"), ("MTART", "mtart"),
-        ("MEINS", "meins"), ("BISMT", "bismt"), ("MFRPN", "mfrpn"),
-        ("EAN11", "ean11"), ("MBRSH", "mbrsh"), ("SPART", "spart")
+        ("Material Description", "maktx"),
+        ("Material Group", "matkl"),
+        ("Material Type", "mtart"),
+        ("Base Unit of Measure", "meins"),
+        ("Old Material Number", "bismt"),
+        ("Manufacturer Part Number", "mfrpn"),
+        ("EAN/UPC", "ean11"),
+        ("Industry Sector", "mbrsh"),
+        ("Division", "spart")
     ]
     record_by_material = {str(r["matnr"]): r for r in records}
     conflicts = []

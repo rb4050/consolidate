@@ -638,287 +638,415 @@ def export_report(r):
     return out.getvalue()
 
 
+# -----------------------------------------------------------------------------
+# Source selection and extraction
+# -----------------------------------------------------------------------------
 st.markdown("### Select Data Source")
 mode = st.radio(
     "Choose data source",
-    ["Direct Excel Upload", "Connect to SAP OData"],
+    ["Connect to SAP OData", "Direct Excel Upload"],
     horizontal=True,
     label_visibility="collapsed",
+    key="mm_source_mode",
 )
-source = None
-if mode == "Direct Excel Upload":
-    uploaded = st.file_uploader(
-        "Upload SAP MM workbook (.xlsx)", type=["xlsx"], key="mm_upload"
+
+
+def discover_entity_sets(metadata_url, auth, verify_ssl=True):
+    response = requests.get(
+        metadata_url, auth=auth, timeout=45, verify=verify_ssl,
+        headers={"Accept": "application/xml"},
     )
-    if uploaded:
-        try:
-            source = load_excel(uploaded)
-            st.success(f"Loaded {len(source):,} unique material master records.")
-            with st.expander("Preview normalized material data"):
-                st.dataframe(
-                    display_columns(source), use_container_width=True, hide_index=True
-                )
-        except Exception as e:
-            st.error(f"Excel loading error: {e}")
-else:
-    st.subheader("Connect to SAP S4S – OData")
-    st.caption("Uses the metadata discovery and HTTP Basic Authentication connection approach from your shared SAP connection code.")
+    response.raise_for_status()
+    root = ET.fromstring(response.content)
+    found = set()
+    for element in root.iter():
+        if element.tag.rsplit("}", 1)[-1] == "EntitySet":
+            name = element.attrib.get("Name")
+            if name:
+                found.add(name)
+    return sorted(found)
 
-    with st.form("sap_mm_form"):
-        metadata_url = st.text_input(
-            "SAP Metadata URL",
-            value=DEFAULT_METADATA_URL,
-            help="Use the exact S4S API_PRODUCT_SRV/$metadata URL supplied by your SAP/Basis team."
-        )
-        user = st.text_input("SAP Username")
-        pwd = st.text_input("SAP Password", type="password")
-        verify_ssl = st.checkbox("Verify server SSL certificate", value=True)
-        connect = st.form_submit_button("Connect and Discover Entities", type="primary")
 
-    def discover_entity_sets(metadata_url, auth, verify_ssl=True):
+def fetch_entity(service_root, entity_set, auth, verify_ssl=True, max_rows=0, page_size=500):
+    """Fetch all OData pages; max_rows=0 means no client-side row cap."""
+    base_url = service_root.rstrip("/") + "/"
+    next_url = urljoin(base_url, entity_set) + f"?$format=json&$top={int(page_size)}"
+    records, pages = [], 0
+    seen_links = set()
+    while next_url:
+        if next_url in seen_links:
+            raise RuntimeError(f"SAP repeated a continuation link for {entity_set}; pagination stopped safely.")
+        seen_links.add(next_url)
         response = requests.get(
-            metadata_url, auth=auth, timeout=45, verify=verify_ssl,
-            headers={"Accept": "application/xml"}
+            next_url, auth=auth, timeout=(15, 120), verify=verify_ssl,
+            headers={"Accept": "application/json"},
         )
         response.raise_for_status()
-        root = ET.fromstring(response.content)
-        found = set()
-        for element in root.iter():
-            if element.tag.rsplit("}", 1)[-1] == "EntitySet":
-                name = element.attrib.get("Name")
-                if name:
-                    found.add(name)
-        return sorted(found)
+        payload = response.json()
+        if "d" in payload:  # OData V2
+            data = payload.get("d") or {}
+            batch = data.get("results", []) if isinstance(data, dict) else []
+            next_link = data.get("__next") if isinstance(data, dict) else None
+        else:  # OData V4
+            batch = payload.get("value", []) if isinstance(payload, dict) else []
+            next_link = payload.get("@odata.nextLink") if isinstance(payload, dict) else None
+        records.extend(row for row in batch if isinstance(row, dict))
+        pages += 1
+        if max_rows and len(records) >= max_rows:
+            records = records[:max_rows]
+            break
+        next_url = urljoin(response.url, next_link) if next_link else None
+        if pages > 10000:
+            raise RuntimeError(f"Pagination safety stop reached for {entity_set} after 10,000 pages.")
+    cleaned = [
+        {k: v for k, v in row.items() if not str(k).startswith("__") and not str(k).startswith("@")}
+        for row in records
+    ]
+    return pd.DataFrame(cleaned), pages
 
-    def fetch_entity(service_root, entity_set, auth, verify_ssl=True, max_rows=0, page_size=500):
-        """Fetch every OData V2/V4 page unless a per-entity row limit is selected."""
-        base_url = service_root.rstrip("/") + "/"
-        next_url = urljoin(base_url, entity_set) + f"?$format=json&$top={int(page_size)}"
-        records, pages = [], 0
-        while next_url:
-            response = requests.get(
-                next_url, auth=auth, timeout=(15, 120), verify=verify_ssl,
-                headers={"Accept": "application/json"}
-            )
-            response.raise_for_status()
-            payload = response.json()
-            if "d" in payload:
-                data = payload.get("d") or {}
-                batch = data.get("results", []) if isinstance(data, dict) else []
-                next_link = data.get("__next") if isinstance(data, dict) else None
-            else:
-                batch = payload.get("value", []) if isinstance(payload, dict) else []
-                next_link = payload.get("@odata.nextLink") if isinstance(payload, dict) else None
 
-            records.extend(row for row in batch if isinstance(row, dict))
-            pages += 1
-            if max_rows and len(records) >= max_rows:
-                records = records[:max_rows]
-                break
-            next_url = urljoin(response.url, next_link) if next_link else None
-            if pages > 10000:
-                raise RuntimeError(f"Pagination safety stop reached for {entity_set}.")
-        cleaned = [
-            {k: v for k, v in row.items()
-             if not str(k).startswith("__") and not str(k).startswith("@")}
-            for row in records
-        ]
-        return pd.DataFrame(cleaned), pages
+def _safe_pct(numerator, denominator):
+    return round(float(numerator) / float(denominator) * 100, 2) if denominator else 0.0
 
-    if connect:
-        try:
-            if not metadata_url.strip() or not user or not pwd:
-                raise ValueError("Enter the metadata URL, SAP username and password.")
-            auth = HTTPBasicAuth(user, pwd)
-            discovered = discover_entity_sets(metadata_url.strip(), auth, verify_ssl)
-            st.session_state["mm_sap_entities"] = discovered
-            st.session_state["mm_sap_connection"] = {
-                "metadata_url": metadata_url.strip(),
-                "username": user,
-                "password": pwd,
-                "verify_ssl": verify_ssl,
+
+def analyze_entity_frames(raw_frames, threshold=80):
+    """Analyze every fetched entity independently, then build all-entity KPIs."""
+    entity_results = {}
+    combined = {
+        "source_df": [], "match_groups_df": [], "duplicate_summary_df": [],
+        "duplicate_pairs_df": [], "conflict_df": [], "golden_df": [],
+    }
+    total_raw_records = sum(len(frame) for frame in raw_frames.values())
+    total_groups = total_impacted = total_golden = total_candidates = total_possible = 0
+    weighted = {k: 0.0 for k in ["completeness_score", "uniqueness_score", "consistency_score", "validity_score", "dq_score", "overall_mdm_score"]}
+    weighted_records = 0
+    raw_nonempty = raw_cells = 0
+
+    for entity_name, raw in raw_frames.items():
+        raw = raw.copy()
+        raw_nonempty += int(raw.notna().astype(bool).sum().sum()) if not raw.empty else 0
+        raw_cells += int(raw.shape[0] * raw.shape[1])
+        table = ENTITY_TO_TABLE.get(entity_name)
+        normalized = normalize_table(raw, table) if table and not raw.empty else pd.DataFrame()
+        if not normalized.empty:
+            # Ensure the common consolidation engine receives a consistent schema.
+            entity_source = normalized.reindex(columns=ALL_FIELDS, fill_value="").copy()
+            result = consolidate(entity_source, threshold)
+            result["analysis_status"] = "Material-key analysis completed"
+            result["raw_record_count"] = len(raw)
+            result["normalized_record_count"] = len(entity_source)
+            for key_name in combined:
+                frame = result.get(key_name, pd.DataFrame()).copy()
+                if not frame.empty:
+                    frame.insert(0, "OData Entity", entity_name)
+                combined[key_name].append(frame)
+            n = len(entity_source)
+            total_groups += result["duplicate_group_count"]
+            total_impacted += result["duplicate_affected_records"]
+            total_golden += result["golden_record_count"]
+            total_candidates += result["candidate_pairs_checked"]
+            total_possible += result["all_possible_pairs"]
+            for metric in weighted:
+                weighted[metric] += float(result[metric]) * n
+            weighted_records += n
+        else:
+            # Keep the entity visible in the analysis even if its payload does not
+            # expose a recognized Product/Material key for fuzzy matching.
+            result = {
+                "total_records": len(raw), "duplicate_group_count": 0,
+                "duplicate_affected_records": 0, "golden_record_count": 0,
+                "redundancy_rate": 0.0, "completeness_score": _safe_pct(
+                    raw_nonempty, raw_cells
+                ), "uniqueness_score": 100.0 if len(raw) else 0.0,
+                "consistency_score": 100.0 if len(raw) else 0.0,
+                "validity_score": 0.0, "dq_score": 0.0,
+                "overall_mdm_score": 0.0, "candidate_pairs_checked": 0,
+                "all_possible_pairs": len(raw) * (len(raw) - 1) // 2,
+                "analysis_status": "Raw records counted; material key not recognized, so fuzzy material matching was not applicable",
+                "raw_record_count": len(raw), "normalized_record_count": 0,
             }
-            st.success(f"Connected. Discovered {len(discovered)} entity sets from live S4S metadata.")
-        except requests.exceptions.SSLError as e:
-            st.error(f"SSL certificate verification failed: {e}")
-        except requests.exceptions.HTTPError as e:
-            status = e.response.status_code if e.response is not None else "unknown"
-            detail = e.response.text[:800] if e.response is not None else str(e)
-            st.error(f"SAP returned HTTP {status}. Check URL, credentials, service activation and authorizations. {detail}")
-        except ET.ParseError:
-            st.error("SAP metadata response was not valid XML. Confirm the URL ends in /$metadata.")
-        except requests.exceptions.RequestException as e:
-            st.error(f"Could not reach S4S. Check VPN, host, port and network access. {e}")
-        except Exception as e:
-            st.error(f"SAP connection failed: {e}")
+            for key_name in combined:
+                combined[key_name].append(pd.DataFrame())
+        entity_results[entity_name] = result
 
-    discovered = st.session_state.get("mm_sap_entities", [])
-    conn = st.session_state.get("mm_sap_connection")
+    # Aggregate entity-level measurements using each entity's full record count.
+    denominator = weighted_records or total_raw_records
+    avg = {k: round(weighted[k] / weighted_records, 2) if weighted_records else 0.0 for k in weighted}
+    # DQ/completeness across all fetched payloads is additionally grounded in raw cells.
+    raw_completeness = _safe_pct(raw_nonempty, raw_cells)
+    if not weighted_records and total_raw_records:
+        avg["completeness_score"] = raw_completeness
+        avg["uniqueness_score"] = 100.0
+        avg["consistency_score"] = 100.0
+    overall_redundancy = _safe_pct(total_impacted, weighted_records)
+    overall = {
+        "source_df": pd.concat(combined["source_df"], ignore_index=True) if combined["source_df"] else pd.DataFrame(),
+        "match_groups_df": pd.concat(combined["match_groups_df"], ignore_index=True) if combined["match_groups_df"] else pd.DataFrame(),
+        "duplicate_summary_df": pd.concat(combined["duplicate_summary_df"], ignore_index=True) if combined["duplicate_summary_df"] else pd.DataFrame(),
+        "duplicate_pairs_df": pd.concat(combined["duplicate_pairs_df"], ignore_index=True) if combined["duplicate_pairs_df"] else pd.DataFrame(),
+        "conflict_df": pd.concat(combined["conflict_df"], ignore_index=True) if combined["conflict_df"] else pd.DataFrame(),
+        "golden_df": pd.concat(combined["golden_df"], ignore_index=True) if combined["golden_df"] else pd.DataFrame(),
+        "total_records": total_raw_records,
+        "analyzed_material_records": weighted_records,
+        "duplicate_group_count": total_groups,
+        "duplicate_affected_records": total_impacted,
+        "golden_record_count": total_golden,
+        "redundancy_rate": overall_redundancy,
+        "completeness_score": avg["completeness_score"] if weighted_records else raw_completeness,
+        "uniqueness_score": avg["uniqueness_score"],
+        "consistency_score": avg["consistency_score"],
+        "validity_score": avg["validity_score"],
+        "dq_score": avg["dq_score"],
+        "overall_mdm_score": avg["overall_mdm_score"],
+        "candidate_pairs_checked": total_candidates,
+        "all_possible_pairs": total_possible,
+        "raw_completeness_score": raw_completeness,
+    }
+    return overall, entity_results
 
-    if discovered and conn:
-        st.markdown("### Entity extraction")
-        available_core = [e for e in SCREENSHOT_ENTITY_SETS if e in discovered]
-        if "A_Product" not in available_core:
-            st.warning("A_Product is not available in live metadata. It is required as the material-master base for this consolidation workflow.")
 
-        selected_entities = st.multiselect(
-            "Select OData entities to extract",
-            options=discovered,
-            default=available_core,
-            help="The 32 entities from your screenshots are included when exposed by S4S. Select the entities you want to fetch and inspect."
-        )
+# Source-specific state is kept separate so changing the radio control does not
+# accidentally reuse stale data from a different source.
+if mode == "Connect to SAP OData":
+    st.subheader("Connect to SAP S4S – OData")
+    st.caption("Enter your S4S metadata URL and credentials. The Fetch button discovers the live entity sets and extracts the selected entities.")
+    metadata_url = st.text_input(
+        "SAP Metadata URL", value=DEFAULT_METADATA_URL,
+        help="Use the exact API_PRODUCT_SRV/$metadata URL provided by your SAP/Basis team.",
+        key="mm_metadata_url",
+    )
+    c1, c2 = st.columns(2)
+    with c1:
+        user = st.text_input("SAP Username", key="mm_sap_user")
+    with c2:
+        pwd = st.text_input("SAP Password", type="password", key="mm_sap_password")
+    verify_ssl = st.checkbox("Verify server SSL certificate", value=True, key="mm_verify_ssl")
 
-        limit_choice = st.selectbox(
-            "Records per entity",
-            RECORD_LIMIT_OPTIONS,
-            index=5,
-            help="'All' follows every SAP continuation link until no further page is returned."
-        )
-        custom_limit = None
-        if limit_choice == "Custom":
-            custom_limit = st.number_input(
-                "Custom maximum records per entity",
-                min_value=1, max_value=10_000_000, value=2000, step=500
-            )
-        max_rows = 0 if limit_choice == "All" else (int(custom_limit) if limit_choice == "Custom" else int(limit_choice.replace(",", "")))
+    # The entity choices retain the 32 names supplied in the user's S4S screenshots.
+    selected_entities = st.multiselect(
+        "Select OData entities to extract",
+        options=SCREENSHOT_ENTITY_SETS,
+        default=SCREENSHOT_ENTITY_SETS,
+        help="The app validates these selections against the live S4S metadata before extraction.",
+        key="mm_selected_entities",
+    )
+    limit_choice = st.selectbox(
+        "Record count per selected entity", ["All", "Custom number"], index=0,
+        help="All follows every SAP continuation page. Custom number applies separately to each selected entity.",
+        key="mm_record_count_choice",
+    )
+    max_rows = 0
+    if limit_choice == "Custom number":
+        max_rows = int(st.number_input(
+            "Maximum records per entity", min_value=1, max_value=100000000,
+            value=2000, step=500, key="mm_custom_record_count",
+        ))
 
-        page_size = st.selectbox("Rows requested per SAP page", [100, 250, 500, 1000], index=2)
-
-        if st.button("Fetch Selected Entities for Consolidation", type="primary", disabled=not selected_entities):
-            service_root = conn["metadata_url"].rsplit("$metadata", 1)[0]
-            auth = HTTPBasicAuth(conn["username"], conn["password"])
+    if st.button("Fetch Selected Entities", type="primary", disabled=not selected_entities, key="fetch_selected_entities"):
+        try:
+            if not metadata_url.strip() or not user.strip() or not pwd:
+                raise ValueError("Enter the SAP metadata URL, username and password.")
+            auth = HTTPBasicAuth(user, pwd)
+            with st.spinner("Connecting to S4S and discovering available entities..."):
+                discovered = discover_entity_sets(metadata_url.strip(), auth, verify_ssl)
+            missing = [name for name in selected_entities if name not in discovered]
+            entities_to_fetch = [name for name in selected_entities if name in discovered]
+            if not entities_to_fetch:
+                raise ValueError("None of the selected entity sets were found in live S4S metadata.")
+            service_root = metadata_url.strip().rsplit("$metadata", 1)[0]
             fetched_frames, extraction_status = {}, []
             progress = st.progress(0, text="Starting SAP extraction...")
-            for idx, entity in enumerate(selected_entities, 1):
+            for idx, entity in enumerate(entities_to_fetch, 1):
                 try:
                     frame, pages = fetch_entity(
-                        service_root, entity, auth, conn["verify_ssl"],
-                        max_rows=max_rows, page_size=int(page_size)
+                        service_root, entity, auth, verify_ssl,
+                        max_rows=max_rows, page_size=500,
                     )
                     fetched_frames[entity] = frame
                     extraction_status.append({
-                        "OData Entity": entity, "MM Table Mapping": ENTITY_TO_TABLE.get(entity, "Unmapped"),
-                        "Records Retrieved": len(frame), "Pages": pages, "Status": "Retrieved" if not frame.empty else "Empty"
+                        "OData Entity": entity,
+                        "MM Table Mapping": ENTITY_TO_TABLE.get(entity, "Unmapped"),
+                        "Records Retrieved": len(frame), "Pages Retrieved": pages,
+                        "Status": "Retrieved" if not frame.empty else "Empty",
                     })
-                except requests.exceptions.HTTPError as e:
-                    status = e.response.status_code if e.response is not None else "unknown"
+                except requests.exceptions.HTTPError as exc:
+                    status = exc.response.status_code if exc.response is not None else "unknown"
                     extraction_status.append({
                         "OData Entity": entity, "MM Table Mapping": ENTITY_TO_TABLE.get(entity, "Unmapped"),
-                        "Records Retrieved": 0, "Pages": 0, "Status": f"HTTP {status}"
+                        "Records Retrieved": 0, "Pages Retrieved": 0, "Status": f"HTTP {status}: {str(exc)[:140]}",
                     })
-                except Exception as e:
+                except Exception as exc:
                     extraction_status.append({
                         "OData Entity": entity, "MM Table Mapping": ENTITY_TO_TABLE.get(entity, "Unmapped"),
-                        "Records Retrieved": 0, "Pages": 0, "Status": str(e)[:180]
+                        "Records Retrieved": 0, "Pages Retrieved": 0, "Status": str(exc)[:180],
                     })
-                progress.progress(idx / len(selected_entities), text=f"Fetching {idx}/{len(selected_entities)}: {entity}")
-
+                progress.progress(idx / len(entities_to_fetch), text=f"Fetching {idx}/{len(entities_to_fetch)}: {entity}")
+            progress.empty()
             st.session_state["mm_entity_frames"] = fetched_frames
             st.session_state["mm_extraction_status"] = pd.DataFrame(extraction_status)
-            st.session_state.pop("mm_results", None)
-            progress.empty()
-            st.success(f"Extraction finished. Retrieved {len(fetched_frames)} selected entity datasets.")
+            st.session_state["mm_results"] = None
+            st.session_state["mm_entity_results"] = {}
+            st.session_state["mm_source_mode_used"] = mode
+            if missing:
+                st.warning("Not present in live S4S metadata and skipped: " + ", ".join(missing))
+            successful = sum(not frame.empty for frame in fetched_frames.values())
+            st.success(f"Extraction finished: {successful} non-empty entity datasets fetched from {len(entities_to_fetch)} selected entities.")
+        except requests.exceptions.SSLError as exc:
+            st.error(f"SSL certificate verification failed: {exc}")
+        except requests.exceptions.HTTPError as exc:
+            status = exc.response.status_code if exc.response is not None else "unknown"
+            detail = exc.response.text[:800] if exc.response is not None else str(exc)
+            st.error(f"SAP returned HTTP {status}. Check URL, credentials, service activation and authorizations. {detail}")
+        except ET.ParseError:
+            st.error("SAP metadata response was not valid XML. Confirm the URL ends in /$metadata.")
+        except requests.exceptions.RequestException as exc:
+            st.error(f"Could not reach S4S. Check VPN, host, port and network access. {exc}")
+        except Exception as exc:
+            st.error(f"SAP extraction failed: {exc}")
 
     raw_frames = st.session_state.get("mm_entity_frames", {})
-    if raw_frames:
+    if raw_frames and st.session_state.get("mm_source_mode_used") == mode:
         st.markdown("### Retrieved SAP entity data")
         status_df = st.session_state.get("mm_extraction_status", pd.DataFrame())
         if not status_df.empty:
             st.dataframe(status_df, use_container_width=True, hide_index=True)
-
         entity_to_view = st.selectbox(
-            "Preview extracted entity output",
-            options=list(raw_frames.keys()),
-            format_func=lambda name: f"{name}  ({len(raw_frames[name]):,} records)"
+            "Preview extracted entity output", options=list(raw_frames.keys()),
+            format_func=lambda name: f"{name}  ({len(raw_frames[name]):,} records)",
+            key="mm_preview_entity",
         )
         st.caption(f"Showing raw OData output for {entity_to_view}. Each entity remains separately stored for inspection.")
         st.dataframe(raw_frames[entity_to_view], use_container_width=True, hide_index=True)
 
-        if st.button("Prepare Consolidation Dataset", type="primary"):
-            logical_tables = {}
-            for entity_name, raw_frame in raw_frames.items():
-                logical_table = ENTITY_TO_TABLE.get(entity_name)
-                if not logical_table or raw_frame.empty:
-                    continue
-                normalized = normalize_table(raw_frame, logical_table)
-                if not normalized.empty:
-                    logical_tables.setdefault(logical_table, []).append(normalized)
+        if st.button("Run Consolidation", type="primary", key="run_all_entity_consolidation"):
+            try:
+                with st.spinner("Analyzing every fetched record across all selected entities..."):
+                    overall, per_entity = analyze_entity_frames(raw_frames, threshold=80)
+                    st.session_state["mm_results"] = overall
+                    st.session_state["mm_entity_results"] = per_entity
+                st.success("Consolidation and entity-wise analysis completed for all fetched entity records.")
+            except Exception as exc:
+                st.error(f"Consolidation failed: {exc}")
 
-            normalized_tables = {
-                table: pd.concat(parts, ignore_index=True).drop_duplicates()
-                for table, parts in logical_tables.items() if parts
-            }
-            if "MARA" not in normalized_tables or normalized_tables["MARA"].empty:
-                st.error("Cannot prepare consolidation: A_Product/MARA data with a recognizable Product/Material key is required.")
-            else:
-                # Keep entity extracts separate above, then normalize and aggregate by MATNR
-                # only for the material-level duplicate/golden-record consolidation engine.
-                st.session_state["mm_sap_source"] = build_material_dataset(normalized_tables)
-                st.success(
-                    f"Consolidation dataset prepared: {len(st.session_state['mm_sap_source']):,} material records "
-                    f"from {len(normalized_tables)} logical MM tables."
-                )
-
-    source = st.session_state.get("mm_sap_source")
-    if source is not None:
-        st.success(f"Consolidation dataset ready: {len(source):,} materials.")
-
-
-if source is not None and not source.empty:
-    st.caption(
-        "Duplicate threshold: 80%. MATNR is treated as the record key, not a similarity field."
-    )
-    if st.button("Consolidate Materials", type="primary"):
+elif mode == "Direct Excel Upload":
+    uploaded = st.file_uploader("Upload SAP MM workbook (.xlsx)", type=["xlsx"], key="mm_upload")
+    if uploaded is not None:
         try:
-            with st.spinner("Running material master consolidation..."):
-                st.session_state["mm_results"] = consolidate(source, 80)
-            st.success("Material consolidation completed.")
-        except Exception as e:
-            st.error(f"Consolidation failed: {e}")
-if "mm_results" in st.session_state:
-    r = st.session_state["mm_results"]
+            excel_source = load_excel(uploaded)
+            st.success(f"Loaded {len(excel_source):,} unique material master records.")
+            with st.expander("Preview normalized material data", expanded=True):
+                st.dataframe(display_columns(excel_source), use_container_width=True, hide_index=True)
+            if st.button("Run Consolidation", type="primary", key="run_excel_consolidation"):
+                with st.spinner("Running material master consolidation..."):
+                    result = consolidate(excel_source, 80)
+                result["total_records"] = len(excel_source)
+                st.session_state["mm_results"] = result
+                st.session_state["mm_entity_results"] = {}
+                st.success("Excel consolidation completed.")
+        except Exception as exc:
+            st.error(f"Excel loading or consolidation error: {exc}")
+
+
+# -----------------------------------------------------------------------------
+# Overall results and entity-wise drill-down
+# -----------------------------------------------------------------------------
+r = st.session_state.get("mm_results")
+if r:
     st.markdown("---")
-    st.header("MM Data Quality & Consolidation Dashboard")
+    st.header("Overall Data Quality & Consolidation Dashboard")
+    st.caption(
+        f"Overall KPIs include all {r['total_records']:,} raw records fetched across the selected entities. "
+        f"Material-level matching was run separately within each entity where a Product/Material key was available; "
+        f"{r.get('analyzed_material_records', r['total_records']):,} records had a recognized material key."
+        if "analyzed_material_records" in r else
+        f"Overall KPIs calculated from {r['total_records']:,} uploaded material records."
+    )
     a = st.columns(4)
-    a[0].metric("Total Materials", f"{r['total_records']:,}")
+    a[0].metric("Total Entity Records Fetched", f"{r['total_records']:,}")
     a[1].metric("Duplicate Groups", f"{r['duplicate_group_count']:,}")
-    a[2].metric("Impacted Materials", f"{r['duplicate_affected_records']:,}")
-    a[3].metric("Golden Materials", f"{r['golden_record_count']:,}")
+    a[2].metric("Impacted Records", f"{r['duplicate_affected_records']:,}")
+    a[3].metric("Golden Records", f"{r['golden_record_count']:,}")
     b = st.columns(4)
     b[0].metric("Redundancy Rate", f"{r['redundancy_rate']:.2f}%")
     b[1].metric("DQ Score", f"{r['dq_score']:.2f}%")
     b[2].metric("Uniqueness", f"{r['uniqueness_score']:.2f}%")
     b[3].metric("Overall MDM Score", f"{r['overall_mdm_score']:.2f}%")
     st.caption(
-        f"Completeness {r['completeness_score']:.2f}% · Consistency {r['consistency_score']:.2f}% · Validity {r['validity_score']:.2f}%"
+        f"Completeness {r['completeness_score']:.2f}% · Consistency {r['consistency_score']:.2f}% · "
+        f"Validity {r['validity_score']:.2f}% · Raw payload completeness {r.get('raw_completeness_score', r['completeness_score']):.2f}%"
     )
     st.caption(
-        f"Performance: checked {r['candidate_pairs_checked']:,} candidate pairs out of {r['all_possible_pairs']:,} possible pairs."
+        f"Candidate pairs checked: {r['candidate_pairs_checked']:,} · "
+        f"Possible pairs within entity datasets: {r['all_possible_pairs']:,}"
     )
-    for title, k in [
-        ("Match Groups", "match_groups_df"),
-        ("Duplicate Summary", "duplicate_summary_df"),
-        ("Duplicate Records", "duplicate_pairs_df"),
-        ("Conflict Records", "conflict_df"),
-        ("Golden Materials", "golden_df"),
+
+    entity_results = st.session_state.get("mm_entity_results", {})
+    if entity_results:
+        st.subheader("Entity-wise Analysis")
+        entity_summary = []
+        for entity_name, er in entity_results.items():
+            entity_summary.append({
+                "OData Entity": entity_name,
+                "Records Fetched": er.get("raw_record_count", er.get("total_records", 0)),
+                "Records Analyzed": er.get("normalized_record_count", er.get("total_records", 0)),
+                "Duplicate Groups": er.get("duplicate_group_count", 0),
+                "Impacted Records": er.get("duplicate_affected_records", 0),
+                "Golden Records": er.get("golden_record_count", 0),
+                "Redundancy Rate (%)": er.get("redundancy_rate", 0.0),
+                "DQ Score (%)": er.get("dq_score", 0.0),
+                "Analysis Status": er.get("analysis_status", "Completed"),
+            })
+        st.dataframe(pd.DataFrame(entity_summary), use_container_width=True, hide_index=True)
+
+        for entity_name, er in entity_results.items():
+            with st.expander(f"{entity_name} — {er.get('raw_record_count', 0):,} fetched records", expanded=False):
+                c = st.columns(4)
+                c[0].metric("Records Fetched", f"{er.get('raw_record_count', 0):,}")
+                c[1].metric("Duplicate Groups", f"{er.get('duplicate_group_count', 0):,}")
+                c[2].metric("Impacted Records", f"{er.get('duplicate_affected_records', 0):,}")
+                c[3].metric("Golden Records", f"{er.get('golden_record_count', 0):,}")
+                d = st.columns(4)
+                d[0].metric("DQ Score", f"{er.get('dq_score', 0.0):.2f}%")
+                d[1].metric("Redundancy Rate", f"{er.get('redundancy_rate', 0.0):.2f}%")
+                d[2].metric("Uniqueness", f"{er.get('uniqueness_score', 0.0):.2f}%")
+                d[3].metric("MDM Score", f"{er.get('overall_mdm_score', 0.0):.2f}%")
+                st.caption(er.get("analysis_status", "Analysis completed"))
+                for title, key_name in [
+                    ("Duplicate Summary", "duplicate_summary_df"),
+                    ("Duplicate Match Pairs", "duplicate_pairs_df"),
+                    ("Conflict Records", "conflict_df"),
+                    ("Golden Records", "golden_df"),
+                ]:
+                    frame = er.get(key_name)
+                    if isinstance(frame, pd.DataFrame) and not frame.empty:
+                        st.markdown(f"**{title}**")
+                        st.dataframe(display_columns(frame) if key_name == "golden_df" else frame,
+                                     use_container_width=True, hide_index=True)
+
+    for title, key_name in [
+        ("All Entity Match Groups", "match_groups_df"),
+        ("All Entity Duplicate Summary", "duplicate_summary_df"),
+        ("All Entity Duplicate Records", "duplicate_pairs_df"),
+        ("All Entity Conflict Records", "conflict_df"),
+        ("All Entity Golden Records", "golden_df"),
     ]:
-        st.subheader(title)
-        table_view = display_columns(r[k]) if k == "golden_df" else r[k]
-        st.dataframe(table_view, use_container_width=True, hide_index=True)
+        frame = r.get(key_name)
+        if isinstance(frame, pd.DataFrame) and not frame.empty:
+            st.subheader(title)
+            st.dataframe(display_columns(frame) if key_name == "golden_df" else frame,
+                         use_container_width=True, hide_index=True)
+
     st.download_button(
-        "Download MM Consolidation Report (Excel)",
-        data=export_report(r),
-        file_name="SAP_MM_Consolidation_Report.xlsx",
+        "Download Consolidation Report (Excel)", data=export_report(r),
+        file_name="S4S_MM_Entity_Consolidation_Report.xlsx",
         mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
         type="primary",
     )
-
     try:
         ppt_data = create_leadership_ppt(r)
         st.download_button(
-            "Download Leadership Summary (PowerPoint)",
-            data=ppt_data,
-            file_name="SAP_MM_Leadership_Data_Quality_Summary.pptx",
+            "Download Leadership Summary (PowerPoint)", data=ppt_data,
+            file_name="S4S_MM_Leadership_Data_Quality_Summary.pptx",
             mime="application/vnd.openxmlformats-officedocument.presentationml.presentation",
             type="primary",
         )
